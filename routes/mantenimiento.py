@@ -17,6 +17,12 @@ from sqlalchemy import desc, func
 
 from datetime import datetime
 from sockets.socket_handler import socketio
+
+from services.km_service import (
+    KmInvalido,
+    ultimo_km_conocido,
+    validar_km
+)
 import os
 import uuid
 
@@ -250,6 +256,18 @@ def crear():
         return jsonify({
             "error": "Plan del vehículo no existe"
         }), 404
+
+    # =====================================
+    # GUARDIÁN DE KILOMETRAJE
+    # =====================================
+    try:
+        km = validar_km(
+            km,
+            km_anterior=ultimo_km_conocido(vehiculo, vpi),
+            campo='km'
+        )
+    except KmInvalido as exc:
+        return jsonify({"error": str(exc)}), 400
 
     # =====================================
     # SUBIR SOPORTE

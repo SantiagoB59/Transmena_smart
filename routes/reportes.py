@@ -9,6 +9,7 @@ from datetime import (
     datetime,
     timedelta,
     date,
+    time,
 )
 
 from io import BytesIO
@@ -29,6 +30,7 @@ from models import (
     Vehiculo,
     Mantenimiento
 )
+from services.km_service import KM_TOLERANCIA
 from models import (
     Mantenimiento,
     MaquinariaMantenimiento,
@@ -167,6 +169,34 @@ def _fecha_de_alerta(alerta):
     return alerta.created_at
 
 
+def _momento_efectivo_mantenimiento(mantenimiento):
+    """
+    Fecha real de la ejecución a efectos del informe.
+
+    Se usa la mayor entre la fecha del mantenimiento y su fecha de
+    registro. Así una factura cargada después sigue sumando en el
+    consolidado en que venció la alerta, y un mantenimiento registrado
+    el mismo día de la alerta no queda descartado por tener una fecha
+    manual anterior.
+    """
+    momento = None
+
+    fecha = getattr(mantenimiento, 'fecha', None)
+
+    if isinstance(fecha, datetime):
+        momento = fecha
+    elif isinstance(fecha, date):
+        momento = datetime.combine(fecha, time.min)
+
+    creado = getattr(mantenimiento, 'created_at', None)
+
+    if isinstance(creado, datetime):
+        if momento is None or creado > momento:
+            momento = creado
+
+    return momento
+
+
 def existe_mantenimiento_posterior(alerta):
     """
     Una alerta se considera atendida solo si existe un mantenimiento
@@ -176,21 +206,52 @@ def existe_mantenimiento_posterior(alerta):
     octubre se atendió en noviembre, debe dejar de contar como pendiente.
     """
     fecha_alerta = _fecha_de_alerta(alerta)
+    momento_alerta = (
+        datetime.combine(fecha_alerta, time.min)
+        if fecha_alerta
+        else None
+    )
+
+    ultimo_km = (alerta.metadata_json or {}).get('ultimo_km')
+
+    def posterior(mantenimiento):
+        momento = _momento_efectivo_mantenimiento(mantenimiento)
+
+        if not (
+            momento is None
+            or momento_alerta is None
+            or momento >= momento_alerta
+        ):
+            return False
+
+        km_ejecucion = getattr(mantenimiento, 'km', None)
+
+        if ultimo_km is not None and km_ejecucion is not None:
+            try:
+                if int(km_ejecucion) < int(ultimo_km) - KM_TOLERANCIA:
+                    return False
+            except (TypeError, ValueError):
+                pass
+
+        return True
 
     if alerta.vehiculo_id:
-        return Mantenimiento.query.filter(
+        mantenimientos = Mantenimiento.query.filter(
             Mantenimiento.completado == True,
-            Mantenimiento.vehiculo_plan_item_id == alerta.vehiculo_plan_item_id,
-            Mantenimiento.fecha >= fecha_alerta
-        ).first() is not None
+            Mantenimiento.vehiculo_plan_item_id
+            == alerta.vehiculo_plan_item_id
+        ).all()
+
+        return any(posterior(m) for m in mantenimientos)
 
     if alerta.maquinaria_id:
-        return MaquinariaMantenimiento.query.filter(
+        mantenimientos = MaquinariaMantenimiento.query.filter(
             MaquinariaMantenimiento.completado == True,
             MaquinariaMantenimiento.maquinaria_plan_item_id
-            == alerta.maquinaria_plan_item_id,
-            MaquinariaMantenimiento.fecha >= fecha_alerta
-        ).first() is not None
+            == alerta.maquinaria_plan_item_id
+        ).all()
+
+        return any(posterior(m) for m in mantenimientos)
 
     return False
 
@@ -673,6 +734,13 @@ def obtener_registros_indicador(
     def mantenimientos_candidatos(alerta):
         """Mantenimientos completados que pueden atender la alerta."""
         fecha_alerta = _fecha_de_alerta(alerta)
+        momento_alerta = (
+            datetime.combine(fecha_alerta, time.min)
+            if fecha_alerta
+            else None
+        )
+        metadata = alerta.metadata_json or {}
+        ultimo_km = metadata.get('ultimo_km')
         encontrados = []
 
         if getattr(alerta, 'mantenimiento_id', None):
@@ -694,11 +762,7 @@ def obtener_registros_indicador(
                 Mantenimiento.query.filter(
                     Mantenimiento.completado == True,
                     Mantenimiento.vehiculo_plan_item_id
-                    == alerta.vehiculo_plan_item_id,
-                    Mantenimiento.fecha >= fecha_alerta
-                ).order_by(
-                    Mantenimiento.fecha.asc(),
-                    Mantenimiento.id.asc()
+                    == alerta.vehiculo_plan_item_id
                 ).all()
             )
 
@@ -707,11 +771,7 @@ def obtener_registros_indicador(
                 MaquinariaMantenimiento.query.filter(
                     MaquinariaMantenimiento.completado == True,
                     MaquinariaMantenimiento.maquinaria_plan_item_id
-                    == alerta.maquinaria_plan_item_id,
-                    MaquinariaMantenimiento.fecha >= fecha_alerta
-                ).order_by(
-                    MaquinariaMantenimiento.fecha.asc(),
-                    MaquinariaMantenimiento.id.asc()
+                    == alerta.maquinaria_plan_item_id
                 ).all()
             )
 
@@ -724,9 +784,46 @@ def obtener_registros_indicador(
                 type(mantenimiento).__name__,
                 mantenimiento.id
             )
-            if clave not in vistos:
-                vistos.add(clave)
-                unicos.append(mantenimiento)
+            if clave in vistos:
+                continue
+
+            momento = _momento_efectivo_mantenimiento(mantenimiento)
+
+            # Un mantenimiento anterior a la alerta no la atiende,
+            # aunque esté enlazado directamente por una resolución vieja.
+            if (
+                momento_alerta is not None
+                and momento is not None
+                and momento < momento_alerta
+            ):
+                continue
+
+            # La ejecución no puede tener menos km que el último km
+            # conocido por la alerta (descabellados históricos).
+            km_ejecucion = getattr(mantenimiento, 'km', None)
+
+            if (
+                ultimo_km is not None
+                and km_ejecucion is not None
+            ):
+                try:
+                    if (
+                        int(km_ejecucion)
+                        < int(ultimo_km) - KM_TOLERANCIA
+                    ):
+                        continue
+                except (TypeError, ValueError):
+                    pass
+
+            vistos.add(clave)
+            unicos.append(mantenimiento)
+
+        unicos.sort(
+            key=lambda m: (
+                _momento_efectivo_mantenimiento(m) or datetime.min,
+                m.id or 0
+            )
+        )
 
         return unicos
 
@@ -763,19 +860,23 @@ def obtener_registros_indicador(
 
     def alerta_es_destino_original(alerta, mantenimiento):
         """
-        La ejecución solo cuenta en el consolidado de su alerta más
-        antigua. Así una factura registrada después sigue sumando en
-        el mes en que se venció la alerta, pero NO se repite en un
-        consolidado posterior.
+        La ejecución solo cuenta en la alerta más antigua del mismo
+        ítem. Así una factura registrada después sigue sumando en el
+        mes en que se venció, pero NO se repite en un consolidado
+        posterior.
         """
-        fecha_mantenimiento = getattr(mantenimiento, 'fecha', None)
+        momento = _momento_efectivo_mantenimiento(mantenimiento)
 
-        if fecha_mantenimiento is None or alerta.created_at is None:
+        if momento is None or alerta.created_at is None:
             return True
+
+        if alerta.created_at > momento:
+            return False
 
         consulta = Alerta.query.filter(
             Alerta.tipo == TIPO_ALERTA_INDICADOR,
             Alerta.created_at < alerta.created_at,
+            Alerta.created_at <= momento,
             Alerta.id != alerta.id
         )
 
@@ -795,24 +896,11 @@ def obtener_registros_indicador(
         clave_actual = clave_de_duplicado(alerta)
 
         for otra in consulta.all():
-            # PENDIENTE/VENCIDO del mismo día son la misma alerta:
-            # no se quitan la ejecución entre sí.
+            # PENDIENTE/VENCIDO del mismo día son la misma alerta.
             if clave_de_duplicado(otra) == clave_actual:
                 continue
 
-            if (
-                getattr(otra, 'mantenimiento_id', None)
-                == mantenimiento.id
-            ):
-                return False
-
-            otra_fecha = _fecha_de_alerta(otra)
-
-            if (
-                otra_fecha is not None
-                and otra_fecha <= fecha_mantenimiento
-            ):
-                return False
+            return False
 
         return True
 
@@ -868,8 +956,15 @@ def obtener_registros_indicador(
                 serializar_atendida(alerta, ejecucion)
             )
         else:
+            pendiente = dict(registro)
+
+            # Un enlace directo viejo no puede seguir apareciendo
+            # como ejecución en una alerta que el informe dejó
+            # pendiente.
+            pendiente['mantenimiento_id'] = None
+
             resultado[clave]['pendientes'].append(
-                dict(registro)
+                pendiente
             )
 
     # Orden cronológico dentro de cada lista.
@@ -2870,6 +2965,158 @@ def indicador_mantenimiento():
         maquinaria_id
     )
 
+    # =================================================
+    # 7b. PROGRAMADO VS REALIZADO EN EL PERÍODO
+    # =================================================
+    # PROGRAMADOS = alertas del período (misma fuente del KPI).
+    # REALIZADOS = mantenimientos completados cuya fecha de
+    # registro (created_at) cae dentro del período.
+    inicio_dt = datetime.combine(fecha_inicio, time.min)
+    fin_exclusivo = datetime.combine(
+        fecha_fin + timedelta(days=1),
+        time.min
+    )
+
+    def tipo_realizado(mantenimiento):
+        tipo = (getattr(mantenimiento, 'tipo', '') or '').upper()
+
+        if tipo in ('PREVENTIVO', 'P'):
+            return 'preventivo'
+
+        if tipo in ('INSPECCION', 'I'):
+            return 'inspecciones'
+
+        if tipo == 'CORRECTIVO':
+            return 'correctivo'
+
+        return None
+
+    def clave_comparacion(registro):
+        return (
+            registro.get('tipo_activo'),
+            registro.get('activo'),
+            registro.get('sistema'),
+            registro.get('mantenimiento')
+        )
+
+    realizados_periodo = {
+        'preventivo': [],
+        'correctivo': [],
+        'inspecciones': []
+    }
+
+    consulta_realizados = Mantenimiento.query.filter(
+        Mantenimiento.completado == True,
+        Mantenimiento.created_at >= inicio_dt,
+        Mantenimiento.created_at < fin_exclusivo
+    )
+
+    if vehiculo_id:
+        consulta_realizados = consulta_realizados.filter(
+            Mantenimiento.vehiculo_id == vehiculo_id
+        )
+
+    for mantenimiento in consulta_realizados.all():
+        clave = tipo_realizado(mantenimiento)
+
+        if not clave:
+            continue
+
+        registro = serializar_registro_indicador(
+            mantenimiento, 'MANTENIMIENTO'
+        )
+        registro['fecha_registro'] = _fecha_registro(
+            mantenimiento.created_at
+        )
+        realizados_periodo[clave].append(registro)
+
+    consulta_realizados_maquinaria = (
+        MaquinariaMantenimiento.query.filter(
+            MaquinariaMantenimiento.completado == True,
+            MaquinariaMantenimiento.created_at >= inicio_dt,
+            MaquinariaMantenimiento.created_at < fin_exclusivo
+        )
+    )
+
+    if maquinaria_id:
+        consulta_realizados_maquinaria = (
+            consulta_realizados_maquinaria.filter(
+                MaquinariaMantenimiento.maquinaria_id
+                == maquinaria_id
+            )
+        )
+
+    for mantenimiento in consulta_realizados_maquinaria.all():
+        clave = tipo_realizado(mantenimiento)
+
+        if not clave:
+            continue
+
+        registro = serializar_registro_indicador(
+            mantenimiento, 'MANTENIMIENTO'
+        )
+        registro['fecha_registro'] = _fecha_registro(
+            mantenimiento.created_at
+        )
+        realizados_periodo[clave].append(registro)
+
+    programado_vs_realizado = {}
+
+    for clave_tipo, realizados in realizados_periodo.items():
+        programados = [
+            dict(registro)
+            for registro in registros_por_tipo[clave_tipo]['reportados']
+        ]
+
+        realizados = sorted(
+            realizados,
+            key=lambda r: (
+                r.get('fecha_registro')
+                or r.get('fecha')
+                or '',
+                r.get('id') or 0
+            )
+        )
+
+        fechas_programadas = {}
+
+        for registro in programados:
+            fechas_programadas.setdefault(
+                clave_comparacion(registro),
+                []
+            ).append(registro.get('fecha'))
+
+        for registro in programados:
+            registro['tiene_realizacion'] = any(
+                fecha and registro.get('fecha')
+                and fecha >= registro['fecha']
+                for fecha in fechas_programadas.get(
+                    clave_comparacion(registro), []
+                )
+            )
+
+        for registro in realizados:
+            fecha_real = (
+                registro.get('fecha_registro')
+                or registro.get('fecha')
+                or ''
+            )
+
+            registro['corresponde_programado'] = any(
+                fecha and fecha <= fecha_real
+                for fecha in fechas_programadas.get(
+                    clave_comparacion(registro), []
+                )
+            )
+
+        programado_vs_realizado[clave_tipo] = {
+            'programados': len(programados),
+            'realizados': len(realizados),
+            'diferencia': len(realizados) - len(programados),
+            'programados_lista': programados,
+            'realizados_lista': realizados
+        }
+
     preventivos_reportados = len(
         registros_por_tipo['preventivo']['reportados']
     )
@@ -3204,6 +3451,12 @@ def indicador_mantenimiento():
         # =================================================
 
         "registros_por_tipo": registros_por_tipo,
+
+        # =================================================
+        # PROGRAMADO VS REALIZADO EN EL PERÍODO
+        # =================================================
+
+        "programado_vs_realizado": programado_vs_realizado,
 
         # =================================================
         # PENDIENTES POR TIPO (DESPLEGABLE HSEQ)

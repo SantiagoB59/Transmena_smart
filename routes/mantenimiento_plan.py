@@ -11,6 +11,12 @@ from models import (
 
 from datetime import date, timedelta, datetime
 
+from services.km_service import (
+    KmInvalido,
+    ultimo_km_conocido,
+    validar_km
+)
+
 mantenimiento_plan_bp = Blueprint(
     'mantenimiento_plan',
     __name__
@@ -138,6 +144,15 @@ def crear_correctivo_vehiculo(vehiculo_id):
         return jsonify({
             "error": "km_realizado requerido"
         }), 400
+
+    try:
+        km_realizado = validar_km(
+            km_realizado,
+            km_anterior=ultimo_km_conocido(vehiculo),
+            campo='km_realizado'
+        )
+    except KmInvalido as exc:
+        return jsonify({"error": str(exc)}), 400
 
     plan_item = PlanItem.query.get_or_404(
         plan_item_id
@@ -329,7 +344,14 @@ def completar(id):
 
     fecha_hoy = date.today()
 
-    km_actual = vehiculo.km_actual or 0
+    try:
+        km_actual = validar_km(
+            vehiculo.km_actual or 0,
+            km_anterior=ultimo_km_conocido(vehiculo, vpi),
+            campo='km'
+        )
+    except KmInvalido as exc:
+        return jsonify({"error": str(exc)}), 400
 
     tipo_mantenimiento = (
         plan_item.tipo_mantenimiento

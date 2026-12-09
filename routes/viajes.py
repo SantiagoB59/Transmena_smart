@@ -2,6 +2,7 @@ from flask import Blueprint, request, jsonify
 from models import Viaje, Vehiculo
 from extensions import db
 from services.viajes_service import finalizar_viaje
+from services.km_service import KmInvalido
 
 viajes_bp = Blueprint('viajes', __name__)
 
@@ -159,15 +160,13 @@ def finalizar(id):
             "error": "Debe ingresar el kilometraje final."
         }), 400
 
-    if km_fin < viaje.km_inicio:
-        return jsonify({
-            "error": "El kilometraje final no puede ser menor al inicial."
-        }), 400
-
-    finalizar_viaje(
-        viaje,
-        km_fin,
-        data.get("observaciones")
-    )
+    try:
+        finalizar_viaje(
+            viaje,
+            km_fin,
+            data.get("observaciones")
+        )
+    except KmInvalido as exc:
+        return jsonify({"error": str(exc)}), 400
 
     return jsonify(viaje.to_dict())

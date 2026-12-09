@@ -16,6 +16,8 @@ from sqlalchemy import or_
 
 from datetime import date, timedelta
 
+from services.km_service import KmInvalido, validar_km, recalibrar_base_km
+
 vehiculos_bp = Blueprint('vehiculos', __name__)
 
 UPLOAD_FOLDER = 'uploads/vehiculos'
@@ -172,11 +174,9 @@ def crear():
     # ==========================
     if 'km_actual' in data:
         try:
-            data['km_actual'] = int(data['km_actual'])
-        except:
-            return jsonify({
-                "error": "km_actual debe ser numérico"
-            }), 400
+            data['km_actual'] = validar_km(data['km_actual'])
+        except KmInvalido as exc:
+            return jsonify({"error": str(exc)}), 400
 
     # ==========================
     # CREAR VEHÍCULO
@@ -439,31 +439,26 @@ def actualizar_km(placa):
 
     km = request.args.get('km', type=int)
 
-    if km is None:
-        return jsonify({"error": "km requerido"}), 400
+    try:
+        km = validar_km(
+            km,
+            km_anterior=v.km_actual,
+            campo='km_actual'
+        )
+    except KmInvalido as exc:
+        return jsonify({"error": str(exc)}), 400
 
     # ==========================
     # Kilometraje ingresado
     # ==========================
-    v.km_actual = km
-
-    # ==========================
-    # RECALIBRAR EL SISTEMA
-    # ==========================
-    if (
-        v.km_gps is not None and
-        v.km_gps_inicial is not None and
-        v.km_base_control is not None
-    ):
-        v.km_base_control = km
-        v.km_gps_inicial = v.km_gps
+    recalibrar_base_km(v, km)
 
     # ==========================
     # Cerrar la verificación
     # ==========================
     v.requiere_verificacion_km = False
 
-    v.fecha_ultima_verificacion = date.today()
+    v.ultima_verificacion_km = date.today()
 
     v.fecha_proxima_verificacion = (
         date.today() + timedelta(days=15)

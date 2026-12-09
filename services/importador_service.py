@@ -1,5 +1,11 @@
 from openpyxl import load_workbook
 
+from services.km_service import (
+    KmInvalido,
+    recalibrar_base_km,
+    validar_km
+)
+
 from models import (
     db,
 
@@ -76,6 +82,12 @@ def importar_excel_service(archivo):
                     .first()
                 )
 
+                km_anterior = (
+                    vehiculo.km_actual
+                    if vehiculo
+                    else None
+                )
+
                 # =====================================
                 # CREAR
                 # =====================================
@@ -104,7 +116,19 @@ def importar_excel_service(archivo):
                 vehiculo.conductor = row[10]
                 vehiculo.cc_conductor = row[11]
                 vehiculo.servicio = row[12]
-                vehiculo.km_actual = row[13] or 0
+
+                try:
+                    km_validado = validar_km(
+                        row[13] or 0,
+                        km_anterior=km_anterior,
+                        campo='km_actual'
+                    )
+                except KmInvalido:
+                    raise KmInvalido(
+                        f'km_actual inválido en Excel: {row[13]}'
+                    )
+
+                recalibrar_base_km(vehiculo, km_validado)
                 vehiculo.gps_id = row[14]
 
                 vehiculo.tipo_vehiculo_id = (
